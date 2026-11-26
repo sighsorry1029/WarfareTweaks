@@ -7,7 +7,7 @@ using System.Runtime.CompilerServices;
 
 namespace WarfareTweaks.Tests
 {
-    internal static class Program
+    internal static partial class Program
     {
         private const BindingFlags StaticMembers = BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic;
         private static Assembly _runtime = null!;
@@ -206,7 +206,36 @@ namespace WarfareTweaks.Tests
             });
             Run("runtime: projectile durability fallback honors the world durability rate", TestProjectileDurabilityRate);
             Run("runtime: broken-removal scope protects only its exact inventory and item", TestBrokenRemovalScope);
+            Run("runtime: missing Warfare recipe defaults and saved overrides", TestRecipeConfigDefaults);
+            RunRecipeTests();
+            RegisterThrowingBallisticsTests();
+            RunThrowableStackTests();
         }
+
+        private static void TestRecipeConfigDefaults()
+        {
+            string path = Path.Combine(Path.GetTempPath(), Guid.NewGuid() + ".cfg");
+            try
+            {
+                File.WriteAllText(path, "[Demolisher]\nQuality Multiplier = 0.75\n");
+                Type configType = Assembly.Load("BepInEx").GetType("BepInEx.Configuration.ConfigFile", true)!;
+                object config = Activator.CreateInstance(configType, path, false)!;
+                foreach (var (version, expected) in new[] { ("1.9.2", 1f), ("1.9.3", 0f), ("1.9.6", 0f) })
+                {
+                    var defs = (System.Collections.IDictionary)Invoke("WarfareItemManagerSyncCompat", "BuildDefinitions",
+                        config, typeof(TestCraftingStation), typeof(TestToggle), new Version(version))!;
+                    foreach (string section in new[] { "Crystal Battleaxe", "Stagbreaker", "Iron Sledge", "Demolisher" })
+                    {
+                        object definition = defs[section + "\u001fQuality Multiplier"]!;
+                        Equal(section == "Demolisher" ? 0.75f : expected, definition.GetType().GetProperty("DefaultValue")!.GetValue(definition));
+                    }
+                }
+            }
+            finally { File.Delete(path); }
+        }
+
+        private enum TestCraftingStation { Forge, Workbench, BlackForge }
+        private enum TestToggle { Off, On }
 
         private static void TestProjectileDurabilityRate()
         {

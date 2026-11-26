@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Reflection;
+using System.Reflection.Emit;
 using HarmonyLib;
 using UnityEngine;
 
@@ -53,8 +54,9 @@ internal static class WarfareSkillCompat
 
         int patchedCount = 0;
 
+        Type byRefFloat = typeof(float).MakeByRefType();
         MethodInfo? modifyMethod = fireProjectileBurstPatchType != null
-            ? AccessTools.DeclaredMethod(fireProjectileBurstPatchType, "Modify")
+            ? AccessTools.DeclaredMethod(fireProjectileBurstPatchType, "Modify", new[] { typeof(Attack), typeof(HitData), byRefFloat, byRefFloat })
             : null;
         if (modifyMethod != null)
         {
@@ -65,6 +67,13 @@ internal static class WarfareSkillCompat
                     prefix: new HarmonyMethod(typeof(WarfareSkillCompat), nameof(ReplaceWarfareThrowingProjectileSkillPrefix))))
             {
                 patchedCount++;
+                MethodInfo? burst = AccessTools.DeclaredMethod(typeof(Attack), "FireProjectileBurst", Type.EmptyTypes);
+                if (burst != null && WarfareTweaksCompat.TryPatch(
+                        harmony, burst, "throwing axe flight",
+                        transpiler: new HarmonyMethod(typeof(WarfareSkillCompat), nameof(ScaleThrowingBallisticsTranspiler))))
+                {
+                    patchedCount++;
+                }
             }
         }
 
@@ -143,26 +152,92 @@ internal static class WarfareSkillCompat
             : 0;
     }
 
-    private static bool ReplaceWarfareThrowingProjectileSkillPrefix(
-        Attack a,
-        HitData hit,
-        ref float projVelocity,
-        ref float projectileAccuracy)
+    private static bool ReplaceWarfareThrowingProjectileSkillPrefix(Attack a, HitData hit)
     {
-        if (a == null ||
-            AttackAccess.GetCharacter(a) != Player.m_localPlayer ||
-            hit == null ||
-            !WarfareThrowableCompat.IsWarfareThrowableWeapon(a.GetWeapon()))
+        if (hit == null || !IsLocalThrowingAxe(a))
         {
             return true;
         }
 
         hit.m_skill = Skills.SkillType.Axes;
-        float skillFactor = Player.m_localPlayer.GetSkillFactor(Skills.SkillType.Axes);
-        projVelocity *= 1f + skillFactor;
-        projectileAccuracy *= 1f + skillFactor;
-
         return false;
+    }
+
+    private static bool IsLocalThrowingAxe(Attack attack)
+    {
+        return attack != null && Player.m_localPlayer != null &&
+               AttackAccess.GetCharacter(attack) == Player.m_localPlayer &&
+               WarfareThrowableCompat.IsWarfareThrowableWeapon(attack.GetWeapon());
+    }
+
+    private static IEnumerable<CodeInstruction> ScaleThrowingBallisticsTranspiler(IEnumerable<CodeInstruction> instructions)
+    {
+        List<CodeInstruction> code = new(instructions);
+        MethodInfo? spawnPoint = typeof(Attack).GetMethod("GetProjectileSpawnPoint",
+            BindingFlags.DeclaredOnly | BindingFlags.Instance | BindingFlags.NonPublic, null,
+            new[] { typeof(Vector3).MakeByRefType(), typeof(Vector3).MakeByRefType() }, null);
+        int anchor = spawnPoint == null ? -1 : code.FindIndex(instruction => instruction.Calls(spawnPoint));
+        CodeInstruction? velocity = GetProjectileLocalAddress(code, anchor, nameof(Attack.m_projectileVel));
+        CodeInstruction? minVelocity = GetProjectileLocalAddress(code, anchor, nameof(Attack.m_projectileVelMin));
+        CodeInstruction? spread = GetProjectileLocalAddress(code, anchor, nameof(Attack.m_projectileAccuracy));
+        if (anchor < 0 || code.FindLastIndex(instruction => instruction.Calls(spawnPoint)) != anchor ||
+            velocity == null || minVelocity == null || spread == null)
+        {
+            WarfareTweaksWarningLog.LogOnce("throwing_ballistics_shape",
+                "Skipping throwing axe flight scaling: could not identify the projectile burst calculations.");
+            return code;
+        }
+
+        // Draw, ammo and vanilla skill adjustments are complete. The loop has yet to sample
+        // velocity or spread for any projectile. Only this invocation's locals are changed.
+        code.InsertRange(anchor + 1, new[]
+        {
+            new CodeInstruction(OpCodes.Ldarg_0), velocity, minVelocity, spread,
+            new CodeInstruction(OpCodes.Call, typeof(WarfareSkillCompat).GetMethod(nameof(ApplyLocalThrowingBallistics),
+                BindingFlags.Static | BindingFlags.NonPublic))
+        });
+        return code;
+    }
+
+    private static CodeInstruction? GetProjectileLocalAddress(List<CodeInstruction> code, int end, string fieldName)
+    {
+        FieldInfo? field = typeof(Attack).GetField(fieldName);
+        if (field == null) return null;
+        CodeInstruction? address = null;
+        for (int i = 1; i + 1 < end; i++)
+        {
+            if (code[i - 1].opcode != OpCodes.Ldarg_0 || !code[i].LoadsField(field)) continue;
+            CodeInstruction store = code[i + 1];
+            if (!store.IsStloc()) continue;
+            if (address != null) return null;
+            if (store.opcode == OpCodes.Stloc || store.opcode == OpCodes.Stloc_S)
+            {
+                address = new CodeInstruction(store.opcode == OpCodes.Stloc ? OpCodes.Ldloca : OpCodes.Ldloca_S, store.operand);
+            }
+            else
+            {
+                // stloc.0 through stloc.3 encode the slot in the opcode itself.
+                address = new CodeInstruction(OpCodes.Ldloca_S, (byte)(store.opcode.Value - OpCodes.Stloc_0.Value));
+            }
+        }
+        return address;
+    }
+
+    private static void ApplyLocalThrowingBallistics(Attack attack, ref float velocity, ref float minVelocity, ref float spread)
+    {
+        if (IsLocalThrowingAxe(attack))
+        {
+            ScaleThrowingBallistics(Player.m_localPlayer.GetSkillFactor(Skills.SkillType.Axes),
+                ref velocity, ref minVelocity, ref spread);
+        }
+    }
+
+    private static void ScaleThrowingBallistics(float skillFactor, ref float velocity, ref float minVelocity, ref float spread)
+    {
+        float multiplier = 1f + Mathf.Clamp01(skillFactor);
+        velocity *= multiplier;
+        minVelocity *= multiplier;
+        spread /= multiplier;
     }
 
     private static bool SuppressWarfareSkillPostfixPrefix()

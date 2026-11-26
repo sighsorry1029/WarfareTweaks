@@ -110,6 +110,12 @@ internal static class JewelcraftingThrowableCompat
 
     private static void IsSocketableItemPostfix(ItemDrop.ItemData item, ref bool __result)
     {
+        if (WarfareThrowableCompat.IsLegacyStack(item))
+        {
+            __result = false;
+            return;
+        }
+
         if (__result || item == null || IsUserSocketBlacklisted(item))
         {
             return;

@@ -17,7 +17,7 @@ namespace WarfareTweaks;
 public sealed class WarfareTweaksPlugin : BaseUnityPlugin
 {
     internal const string ModName = "WarfareTweaks";
-    internal const string ModVersion = "1.0.5";
+    internal const string ModVersion = "1.0.6";
     internal const string Author = "sighsorry";
     internal const string ModGUID = $"{Author}.{ModName}";
     internal const string WarfareYamlFileName = "WarfareTweaks.yml";
@@ -64,6 +64,7 @@ public sealed class WarfareTweaksPlugin : BaseUnityPlugin
         _harmony.PatchAll(assembly);
         TryInstallCompatibilityHooks("Warfare effects", () => WarfareCompat.TryInstallHooks(_harmony));
         TryInstallCompatibilityHooks("Warfare skills", () => WarfareSkillCompat.TryInstallHooks(_harmony));
+        TryInstallCompatibilityHooks("Warfare recipe updates", () => WarfareItemManagerSyncCompat.TryInstallRecipeUpdateHook(_harmony));
         TryInstallCompatibilityHooks("Jewelcrafting throwables", () => JewelcraftingThrowableCompat.TryInstallHooks(_harmony));
         SetupWatcher();
     }

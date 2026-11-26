@@ -1,6 +1,6 @@
 # Regression checks
 
-This independent console harness adds no test framework or production abstractions. Three files replace repeated manual parser, tooltip, and scope checks. It is not included in the mod solution or release packages.
+This independent console harness exercises the mod's managed code and reads selected methods from the original game assemblies. It is not included in the mod solution or release packages.
 
 With the .NET 10 SDK, first build the current mod with deployment disabled, then run:
 
@@ -19,6 +19,8 @@ The mod targets `net48` but compiles against Unity's newer Mono libraries. Deskt
 - The built mod DLL is loaded by reflection, and its actual managed methods run for prefab normalization, Haste precedence, tooltip matching, nested scope cleanup and the bounded broken-inventory-item guard. The guard uses real managed Valheim Inventory/ItemData types. SharedData/Attack fixture constructors are bypassed because they create native AnimationCurves; only the fields read by the managed guard are initialized. No Unity GameObject/scene is fabricated, and there is no Unity mock framework.
 - Scope tests exercise the underlying Begin/End methods, including repeated End and out-of-order cleanup. The direct-hit case also manually invokes the actual Postfix/Finalizer methods and checks exception identity. They do **not** run Harmony's dispatcher or prove native patch ordering. Chain scope tests use null AoE arguments; damage, target selection, and the HashSet guard at actual collision time need game tests.
 - Metadata checks resolve the exact `Humanoid.DrainEquipedItemDurability(ItemData, float)`, six-argument `ItemData.GetTooltip`, and five-argument `SEMan.AddStatusEffect` methods in the loaded Valheim assembly. This confirms target availability, not successful Harmony patch installation or invocation.
+- Throwing axe checks apply the flight and inventory transpilers to instructions from the game DLL, check speed and spread at several Axes levels, and serialize a legacy stack with its quantity and custom data. Native inventory movement and the live projectile dispatcher require Unity.
+- Recipe checks exercise fixed upgrader fees at several qualities, ordinary crafting amounts, and missing Warfare config defaults across 1.9.2, 1.9.3 and 1.9.6 with a saved override.
 
 The executable exits nonzero on a failure. Tests are method-level regression evidence, not a substitute for the integration checks below.
 
@@ -28,6 +30,7 @@ The executable exits nonzero on a failure. Tests are method-level regression evi
 - Test Warfare alone, WarfareFireAndIce present/absent, Jewelcrafting present/absent, and the supported SecondaryAttacks/CaptainValheim bridges. Inspect actual Harmony target signatures, priority/order, hook counts and cleanup after an injected exception, including nested direct and generated damage.
 - Throw a stack of one and a legacy multi-stack item until it breaks. Confirm automatic break cleanup retains the intended item; then immediately drop, transfer, sell, consume, and unequip that broken item. Count the total items across both inventories and the world before/after each operation: it must neither increase nor decrease unexpectedly. Test unrelated items and nested removals while the guard is active. Verify one durability charge per throw, no projectile pickup copy, metadata retention, and normal unrelated ammunition consumption.
 - Open craft/upgrade lists with full and partially damaged throwables, repeated tabs, localization changes, configuration reload, and copied ItemData. Check recipe visibility, cost/amount/quality, duplicate recipe rows, and no cumulative mutation across ObjectDB copies.
+- At the Forge of Potential, check each of the six unenhanced throwing axes with and without its tier's idol. Verify a successful upgrade consumes one idol, preserves the axe count and leaves ordinary materials untouched. On Warfare 1.9.0, include Silver and Dvergr. Replace a throwing axe's idol with a custom recipe cost and refresh the UI twice. Only the explicitly configured fee should remain. Disabled and search-filtered recipes should stay hidden.
 - Hit creatures with GreatbowModer and verify valid Pinned effects, missing-VFX safety, full movement stop, and Haste interaction. Check tooltips for each effect with CR/LF and rich text, including repeated tooltip calls and localization.
 - Test one chain against multiple colliders of one creature, parent/child chains, simultaneous independent activations, ownership transfer, and disconnect during a chain. Check actual damage counts on all peers; local instance-ID dedup does not prove network authority.
 - Profile representative combat and inventory UI before/after. Inspect per-frame allocations, AoE name/component searches, tooltip normalization frequency, and recipe/UI regeneration. Check Unity initialization/destruction and watcher/event cleanup for repeated world loads.

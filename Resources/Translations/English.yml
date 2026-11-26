@@ -1,4 +1,5 @@
 wt_effect_adrenaline: 'Adrenaline'
+wt_throwable_legacy_stack: '{0} axes in this stack. Separate one to upgrade or socket it.'
 wt_effect_bash: 'Bash'
 wt_effect_bleeding: 'Bleeding'
 wt_effect_bleeding_secondary: 'Bleeding Secondary'

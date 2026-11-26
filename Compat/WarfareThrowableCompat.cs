@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Runtime.CompilerServices;
 using UnityEngine;
 
 namespace WarfareTweaks;
@@ -22,6 +23,8 @@ internal static class WarfareThrowableCompat
     private static readonly HashSet<string> PatchedWeaponSharedNames = new(StringComparer.OrdinalIgnoreCase);
     private static readonly HashSet<string> PatchedProjectilePrefabNames = new(StringComparer.OrdinalIgnoreCase);
     private static readonly Dictionary<string, Recipe> RecipesByPrefabOrSharedName = new(StringComparer.OrdinalIgnoreCase);
+    private static readonly List<(string PrefabName, Recipe Recipe)> ThrowableUpgradeRecipes = new();
+    private static readonly ConditionalWeakTable<Piece.Requirement, object> InheritedForgeCosts = new();
     private static readonly Dictionary<string, GameObject> DropPrefabsBySharedName = new(StringComparer.OrdinalIgnoreCase);
     private static ObjectDB? _cachedRecipeObjectDb;
     private static ObjectDB? _cachedDropPrefabObjectDb;
@@ -182,9 +185,63 @@ internal static class WarfareThrowableCompat
         ConfigureWeaponDurability(weapon!);
     }
 
+    internal static bool IsLegacyStack(ItemDrop.ItemData? item)
+    {
+        return item != null && item.m_stack > 1 && IsWarfareThrowableWeapon(item);
+    }
+
+    internal static int GetSavedStackSize(int saved, ItemDrop.ItemData item)
+    {
+        int limit = item.m_shared.m_maxStackSize;
+        return limit == 1 && saved > 1 && IsWarfareThrowableWeapon(item) ? saved : Mathf.Min(saved, limit);
+    }
+
+    // Only split in the local player's inventory on equip. Containers and remote copies
+    // retain the saved stack in its original slot until their normal transfer completes.
+    internal static bool TrySeparateForEquip(Inventory inventory, ItemDrop.ItemData item)
+    {
+        if (item.m_stack == 1)
+        {
+            return true;
+        }
+
+        if (item.m_stack < 1 || !inventory.ContainsItem(item) || !inventory.HaveEmptySlot())
+        {
+            return false;
+        }
+
+        ConfigureWeaponDurability(item);
+        for (int y = 0; y < inventory.GetHeight(); ++y)
+        {
+            for (int x = 0; x < inventory.GetWidth(); ++x)
+            {
+                if (inventory.GetItemAt(x, y) != null)
+                {
+                    continue;
+                }
+
+                // The game's split clones custom data and debits the source before
+                // notifying observers. Only the original may retain its equipped flag.
+                bool equipped = item.m_equipped;
+                item.m_equipped = false;
+                try
+                {
+                    return inventory.MoveItemToThis(inventory, item, item.m_stack - 1, x, y);
+                }
+                finally
+                {
+                    item.m_equipped = equipped;
+                }
+            }
+        }
+
+        return false;
+    }
+
     internal static bool TryPrepareJewelcraftingSocketableWeapon(ItemDrop.ItemData? weapon)
     {
-        if (!IsWarfareThrowableWeapon(weapon) && !LooksLikeWarfareThrowableItem(weapon))
+        if (weapon == null || weapon.m_stack > 1 ||
+            (!IsWarfareThrowableWeapon(weapon) && !LooksLikeWarfareThrowableItem(weapon)))
         {
             return false;
         }
@@ -234,6 +291,13 @@ internal static class WarfareThrowableCompat
         List<Recipe> recipes)
     {
         Player? player = Player.m_localPlayer;
+        CraftingStation? station = player?.GetCurrentCraftingStation();
+        // At the Forge, the game includes eligible recipes from every station.
+        // Keep its knowledge, enabled recipe and search filters intact.
+        if (station != null && station.m_upgrader)
+        {
+            return;
+        }
         HashSet<string> listedSharedNames = new(StringComparer.OrdinalIgnoreCase);
         foreach (Recipe recipe in recipes)
         {
@@ -475,6 +539,7 @@ internal static class WarfareThrowableCompat
         out int upgradeRecipeCount)
     {
         upgradeRecipeCount = 0;
+        ThrowableUpgradeRecipes.Clear();
         if (patchedSharedNames.Count == 0)
         {
             return 0;
@@ -491,6 +556,11 @@ internal static class WarfareThrowableCompat
             }
 
             recipe!.m_amount = 1;
+            if (UpgradeTemplatePrefabsByThrowable.ContainsKey(itemPrefabName))
+            {
+                ThrowableUpgradeRecipes.Add((itemPrefabName, recipe));
+            }
+
             if (TryApplyUpgradeTemplate(objectDb, recipe, itemPrefabName, sharedData))
             {
                 upgradeRecipeCount++;
@@ -500,6 +570,26 @@ internal static class WarfareThrowableCompat
         }
 
         return recipeCount;
+    }
+
+    internal static void RefreshUpgradeRecipesAfterCostChange(GameObject ___Prefab)
+    {
+        ObjectDB? objectDb = ObjectDB.instance;
+        if (___Prefab == null || objectDb == null || !ReferenceEquals(objectDb, _cachedRecipeObjectDb))
+        {
+            return;
+        }
+
+        string changedName = GetPrefabName(___Prefab);
+        foreach ((string prefabName, Recipe recipe) in ThrowableUpgradeRecipes)
+        {
+            if (string.Equals(changedName, prefabName, StringComparison.OrdinalIgnoreCase) ||
+                Array.Exists(UpgradeTemplatePrefabsByThrowable[prefabName],
+                    name => string.Equals(name, changedName, StringComparison.OrdinalIgnoreCase)))
+            {
+                TryPrepareThrowableUpgradeRecipe(objectDb, recipe);
+            }
+        }
     }
 
     private static bool TryApplyUpgradeTemplate(
@@ -520,8 +610,7 @@ internal static class WarfareThrowableCompat
 
         ApplyUpgradeTemplateToShared(throwableShared, templateShared);
 
-        bool recipeHasUpgradeCosts = templateRecipe != null &&
-                                     ApplyUpgradeRequirementsFromTemplate(throwableRecipe, templateRecipe);
+        bool recipeHasUpgradeCosts = ApplyUpgradeRequirementsFromTemplate(objectDb, throwablePrefabName, throwableRecipe, templateRecipe);
         if (!recipeHasUpgradeCosts)
         {
             recipeHasUpgradeCosts = EnsureFallbackUpgradeRequirements(throwableRecipe);
@@ -793,63 +882,129 @@ internal static class WarfareThrowableCompat
         }
     }
 
-    private static bool ApplyUpgradeRequirementsFromTemplate(Recipe targetRecipe, Recipe templateRecipe)
+    private static bool ApplyUpgradeRequirementsFromTemplate(ObjectDB objectDb, string prefabName, Recipe targetRecipe, Recipe? templateRecipe)
     {
         List<Piece.Requirement> requirements = new(targetRecipe.m_resources ?? Array.Empty<Piece.Requirement>());
         HashSet<Piece.Requirement> templateHandledRequirements = new();
-        bool changed = false;
-        foreach (Piece.Requirement templateRequirement in templateRecipe.m_resources ?? Array.Empty<Piece.Requirement>())
+        bool hasExplicitForgeCost = requirements.Exists(static row => row?.m_upgraderResource == true &&
+            row.m_resItem != null && !InheritedForgeCosts.TryGetValue(row, out _));
+        bool hasTemplateForgeCost = false;
+        bool rowsChanged = false;
+        foreach (Piece.Requirement templateRequirement in templateRecipe?.m_resources ?? Array.Empty<Piece.Requirement>())
         {
             if (templateRequirement?.m_resItem == null)
             {
                 continue;
             }
 
-            Piece.Requirement? targetRequirement = FindRequirement(requirements, templateRequirement.m_resItem);
-            if (targetRequirement == null)
+            if (templateRequirement.m_upgraderResource)
             {
-                if (templateRequirement.m_amountPerLevel <= 0)
+                hasTemplateForgeCost = true;
+                if (hasExplicitForgeCost)
                 {
                     continue;
                 }
-
-                Piece.Requirement addedRequirement = new()
-                {
-                    m_resItem = templateRequirement.m_resItem,
-                    m_amount = 0,
-                    m_amountPerLevel = templateRequirement.m_amountPerLevel,
-                    m_recover = templateRequirement.m_recover
-                };
-                requirements.Add(addedRequirement);
-                templateHandledRequirements.Add(addedRequirement);
-                changed = true;
-                continue;
             }
+            rowsChanged |= MergeTemplateRequirement(requirements, templateHandledRequirements, templateRequirement);
+        }
 
-            templateHandledRequirements.Add(targetRequirement);
-            if (targetRequirement.m_amountPerLevel != templateRequirement.m_amountPerLevel)
+        // These two Warfare templates had no Forge idol before 1.9.3. Prefer any
+        // explicit cost on the throwable, then the live template, across versions.
+        if (!hasExplicitForgeCost && !hasTemplateForgeCost)
+        {
+            string? idolName = prefabName switch
             {
-                targetRequirement.m_amountPerLevel = templateRequirement.m_amountPerLevel;
-                changed = true;
+                "ThrowAxeSilver_TW" => "Upgrader3Weapon",
+                "ThrowAxeDvergr_TW" => "Upgrader5Weapon",
+                _ => null
+            };
+            GameObject? idolPrefab = idolName == null ? null : objectDb.GetItemPrefab(idolName);
+            if (idolPrefab != null && idolPrefab.TryGetComponent(out ItemDrop idol))
+            {
+                var fallback = new Piece.Requirement { m_resItem = idol, m_amount = 1, m_amountPerLevel = 0, m_upgraderResource = true };
+                rowsChanged |= MergeTemplateRequirement(requirements, templateHandledRequirements, fallback);
             }
         }
 
-        foreach (Piece.Requirement requirement in requirements)
+        // The game consumes every flagged row. Remove only costs we added that
+        // have been superseded by a new template or a recipe author's choice.
+        bool hasOrdinaryUpgradeCost = false;
+        for (int i = requirements.Count - 1; i >= 0; --i)
         {
-            if (requirement?.m_resItem == null || templateHandledRequirements.Contains(requirement))
+            Piece.Requirement requirement = requirements[i];
+            if (requirement == null)
             {
                 continue;
             }
 
-            if (requirement.m_amountPerLevel != 0)
+            bool handled = templateHandledRequirements.Contains(requirement);
+            if (requirement.m_upgraderResource)
+            {
+                if (!handled && InheritedForgeCosts.TryGetValue(requirement, out _))
+                {
+                    requirements.RemoveAt(i);
+                    rowsChanged = true;
+                }
+            }
+            else if (handled)
+            {
+                hasOrdinaryUpgradeCost |= requirement.m_amountPerLevel > 0;
+            }
+            else if (templateRecipe != null && requirement.m_resItem != null)
             {
                 requirement.m_amountPerLevel = 0;
-                changed = true;
             }
         }
+        if (rowsChanged)
+        {
+            targetRecipe.m_resources = requirements.ToArray();
+        }
+        return hasOrdinaryUpgradeCost;
+    }
 
-        targetRecipe.m_resources = requirements.ToArray();
-        return changed || HasUpgradeRequirements(targetRecipe);
+    private static bool MergeTemplateRequirement(List<Piece.Requirement> requirements, HashSet<Piece.Requirement> handled,
+        Piece.Requirement template)
+    {
+        Piece.Requirement? target = FindRequirement(requirements, template);
+        bool added = target == null;
+        if (target == null)
+        {
+            if (!HasUpgradeCost(template))
+            {
+                return false;
+            }
+            target = new Piece.Requirement
+            {
+                m_resItem = template.m_resItem,
+                m_amount = 0,
+                m_upgraderResource = template.m_upgraderResource,
+                m_recover = template.m_recover
+            };
+            requirements.Add(target);
+            if (target.m_upgraderResource)
+            {
+                InheritedForgeCosts.GetOrCreateValue(target);
+            }
+        }
+        handled.Add(target);
+        ApplyTemplateUpgradeCost(target, template);
+        return added;
+    }
+
+    private static bool HasUpgradeCost(Piece.Requirement requirement)
+    {
+        return requirement.m_amountPerLevel > 0 || (requirement.m_upgraderResource && requirement.m_amount > 0);
+    }
+
+    private static void ApplyTemplateUpgradeCost(Piece.Requirement target, Piece.Requirement template)
+    {
+        target.m_amountPerLevel = template.m_amountPerLevel;
+        if (template.m_upgraderResource)
+        {
+            target.m_amount = template.m_amount;
+            target.m_extraAmountOnlyOneIngredient = template.m_extraAmountOnlyOneIngredient;
+            target.m_recover = template.m_recover;
+        }
     }
 
     private static bool EnsureFallbackUpgradeRequirements(Recipe recipe)
@@ -862,44 +1017,32 @@ internal static class WarfareThrowableCompat
                 continue;
             }
 
-            if (requirement.m_amountPerLevel <= 0)
+            if (!requirement.m_upgraderResource && requirement.m_amountPerLevel <= 0 && requirement.m_amount > 0)
             {
                 requirement.m_amountPerLevel = Mathf.Max(1, Mathf.CeilToInt(requirement.m_amount * 0.5f));
             }
 
-            hasUpgradeRequirements = true;
+            hasUpgradeRequirements |= HasUpgradeCost(requirement);
         }
 
         return hasUpgradeRequirements;
     }
 
-    private static bool HasUpgradeRequirements(Recipe recipe)
-    {
-        foreach (Piece.Requirement requirement in recipe.m_resources ?? Array.Empty<Piece.Requirement>())
-        {
-            if (requirement?.m_resItem != null && requirement.m_amountPerLevel > 0)
-            {
-                return true;
-            }
-        }
-
-        return false;
-    }
-
     private static Piece.Requirement? FindRequirement(
         List<Piece.Requirement> requirements,
-        ItemDrop resourceItem)
+        Piece.Requirement template)
     {
-        string resourceName = GetPrefabName(resourceItem.gameObject);
+        string prefabName = GetPrefabName(template.m_resItem.gameObject);
         foreach (Piece.Requirement requirement in requirements)
         {
-            if (requirement?.m_resItem == null)
+            if (requirement?.m_resItem == null || requirement.m_upgraderResource != template.m_upgraderResource)
             {
                 continue;
             }
 
-            if (string.Equals(GetPrefabName(requirement.m_resItem.gameObject), resourceName, StringComparison.OrdinalIgnoreCase) ||
-                string.Equals(requirement.m_resItem.m_itemData.m_shared.m_name, resourceItem.m_itemData.m_shared.m_name, StringComparison.OrdinalIgnoreCase))
+            if (ReferenceEquals(requirement.m_resItem, template.m_resItem) ||
+                string.Equals(GetPrefabName(requirement.m_resItem.gameObject), prefabName, StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(requirement.m_resItem.m_itemData.m_shared.m_name, template.m_resItem.m_itemData.m_shared.m_name, StringComparison.OrdinalIgnoreCase))
             {
                 return requirement;
             }
@@ -911,8 +1054,10 @@ internal static class WarfareThrowableCompat
     private static int ConfigureWeaponDurability(ItemDrop.ItemData weapon)
     {
         ItemDrop.ItemData.SharedData sharedData = weapon.m_shared;
-        weapon.m_stack = 1;
-        sharedData.m_maxStackSize = 1;
+        if (InventoryLoadWarfareThrowableStackPatch.PreservesSavedStacks)
+        {
+            sharedData.m_maxStackSize = 1;
+        }
         sharedData.m_autoStack = false;
         sharedData.m_useDurability = true;
         sharedData.m_canBeReparied = true;

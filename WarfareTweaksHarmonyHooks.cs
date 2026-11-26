@@ -1,5 +1,7 @@
 using System;
 using System.Collections.Generic;
+using System.Reflection;
+using System.Reflection.Emit;
 using HarmonyLib;
 using UnityEngine;
 
@@ -62,6 +64,11 @@ internal static class ItemDataGetTooltipWarfareTweaksFallbackTooltipPatch
     private static void Postfix(ItemDrop.ItemData item, ref string __result)
     {
         WarfareCompat.AppendMissingConfiguredEffectTooltips(item, ref __result);
+        if (WarfareThrowableCompat.IsLegacyStack(item))
+        {
+            __result += "\n" + WarfareTweaksLocalization.Format("$wt_throwable_legacy_stack",
+                "{0} axes in this stack. Separate one to upgrade or socket it.", item.m_stack);
+        }
     }
 }
 
@@ -184,6 +191,102 @@ internal static class InventoryGuiUpdateRecipeListWarfareThrowableUpgradePatch
     private static void Prefix(InventoryGui __instance, List<Recipe> recipes)
     {
         WarfareThrowableCompat.PrepareUpgradeRecipeList(recipes, !__instance.InCraftTab());
+    }
+}
+
+[HarmonyPatch(typeof(Inventory), nameof(Inventory.AddItem), new[] { typeof(int), typeof(int), typeof(float),
+    typeof(Vector2i), typeof(bool), typeof(int), typeof(int), typeof(long), typeof(string),
+    typeof(Dictionary<string, string>), typeof(int), typeof(bool), typeof(bool), typeof(bool) })]
+internal static class InventoryLoadWarfareThrowableStackPatch
+{
+    internal static bool PreservesSavedStacks { get; private set; }
+
+    // Both current and legacy inventory formats use this overload. Preserve the
+    // count at deserialization, before the game places the item and fires Changed.
+    private static IEnumerable<CodeInstruction> Transpiler(IEnumerable<CodeInstruction> instructions)
+    {
+        List<CodeInstruction> code = new(instructions);
+        FieldInfo shared = typeof(ItemDrop.ItemData).GetField(nameof(ItemDrop.ItemData.m_shared))!;
+        FieldInfo limit = typeof(ItemDrop.ItemData.SharedData).GetField(nameof(ItemDrop.ItemData.SharedData.m_maxStackSize))!;
+        FieldInfo count = typeof(ItemDrop.ItemData).GetField(nameof(ItemDrop.ItemData.m_stack))!;
+        MethodInfo min = typeof(Mathf).GetMethod(nameof(Mathf.Min), new[] { typeof(int), typeof(int) })!;
+        int match = -1;
+        for (int i = 0; i + 3 < code.Count; ++i)
+        {
+            if (!code[i].LoadsField(shared) || !code[i + 1].LoadsField(limit) ||
+                !code[i + 2].Calls(min) || !code[i + 3].StoresField(count))
+            {
+                continue;
+            }
+            if (match >= 0)
+            {
+                match = -1;
+                break;
+            }
+            match = i;
+        }
+
+        PreservesSavedStacks = match >= 0;
+        if (PreservesSavedStacks)
+        {
+            // Keep branch targets and exception boundaries on their original instructions.
+            code[match].opcode = code[match + 1].opcode = OpCodes.Nop;
+            code[match].operand = code[match + 1].operand = null;
+            code[match + 2].operand = typeof(WarfareThrowableCompat).GetMethod(nameof(WarfareThrowableCompat.GetSavedStackSize),
+                BindingFlags.Static | BindingFlags.NonPublic);
+        }
+        else
+        {
+            WarfareTweaksWarningLog.LogOnce("throwable_load_stack_clamp",
+                "Saved item stack clamp was not recognized. Keeping the original throwing axe stack limits.");
+        }
+        return code;
+    }
+}
+
+[HarmonyPatch(typeof(ItemDrop.ItemData), nameof(ItemDrop.ItemData.CanRemoveFromStack))]
+internal static class ItemDataSplitWarfareThrowableStackPatch
+{
+    private static void Postfix(ItemDrop.ItemData __instance, ref bool __result)
+    {
+        if (!__result && WarfareThrowableCompat.IsLegacyStack(__instance))
+        {
+            __result = true;
+        }
+    }
+}
+
+[HarmonyPatch(typeof(Humanoid), nameof(Humanoid.EquipItem))]
+internal static class HumanoidEquipWarfareThrowableStackPatch
+{
+    private static bool Prefix(Humanoid __instance, ItemDrop.ItemData item)
+    {
+        if (!WarfareThrowableCompat.IsLegacyStack(item) || __instance is not Player player ||
+            player != Player.m_localPlayer || WarfareThrowableCompat.TrySeparateForEquip(player.GetInventory(), item))
+        {
+            return true;
+        }
+        player.Message(MessageHud.MessageType.Center, "$inventory_needspace");
+        return false;
+    }
+}
+
+[HarmonyPatch(typeof(InventoryGui), "AddRecipeToList")]
+internal static class InventoryGuiListWarfareThrowableStackPatch
+{
+    private static bool Prefix(ItemDrop.ItemData item)
+    {
+        return !WarfareThrowableCompat.IsLegacyStack(item);
+    }
+}
+
+[HarmonyPatch(typeof(InventoryGui), "DoCrafting")]
+internal static class InventoryGuiUpgradeWarfareThrowableStackPatch
+{
+    private static bool Prefix(ItemDrop.ItemData? ___m_craftUpgradeItem)
+    {
+        // The base game removes the entire upgrade source. Recheck at completion.
+        return !WarfareThrowableCompat.IsLegacyStack(___m_craftUpgradeItem);
     }
 }
 

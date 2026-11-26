@@ -8,6 +8,7 @@ using BepInEx;
 using BepInEx.Bootstrap;
 using BepInEx.Configuration;
 using HarmonyLib;
+using UnityEngine;
 
 namespace WarfareTweaks;
 
@@ -46,7 +47,7 @@ internal static class WarfareItemManagerSyncCompat
         RecipeEntry("Crystal Battleaxe", "Crafting Station Level", "4"),
         RecipeEntry("Crystal Battleaxe", "Maximum Crafting Station Level", "7"),
         RecipeEntry("Crystal Battleaxe", "Require only one resource", "Off"),
-        RecipeEntry("Crystal Battleaxe", "Quality Multiplier", "1"),
+        RecipeEntry("Crystal Battleaxe", "Quality Multiplier", "0"),
         RecipeEntry("Crystal Battleaxe", "Crafting Costs", "ElderBark:40,Silver:30,Crystal:10"),
         RecipeEntry("Crystal Battleaxe", "Upgrading Costs", "ElderBark:5,Silver:15,Crystal:3"),
 
@@ -55,7 +56,7 @@ internal static class WarfareItemManagerSyncCompat
         RecipeEntry("Stagbreaker", "Crafting Station Level", "2"),
         RecipeEntry("Stagbreaker", "Maximum Crafting Station Level", "5"),
         RecipeEntry("Stagbreaker", "Require only one resource", "Off"),
-        RecipeEntry("Stagbreaker", "Quality Multiplier", "1"),
+        RecipeEntry("Stagbreaker", "Quality Multiplier", "0"),
         RecipeEntry("Stagbreaker", "Crafting Costs", "RoundLog:20,TrophyDeer:5,LeatherScraps:2"),
         RecipeEntry("Stagbreaker", "Upgrading Costs", "RoundLog:5,TrophyDeer:2,LeatherScraps:1,BoneFragments:10"),
 
@@ -64,7 +65,7 @@ internal static class WarfareItemManagerSyncCompat
         RecipeEntry("Iron Sledge", "Crafting Station Level", "2"),
         RecipeEntry("Iron Sledge", "Maximum Crafting Station Level", "5"),
         RecipeEntry("Iron Sledge", "Require only one resource", "Off"),
-        RecipeEntry("Iron Sledge", "Quality Multiplier", "1"),
+        RecipeEntry("Iron Sledge", "Quality Multiplier", "0"),
         RecipeEntry("Iron Sledge", "Crafting Costs", "ElderBark:10,Iron:30,YmirRemains:4,TrophyDraugrElite:1"),
         RecipeEntry("Iron Sledge", "Upgrading Costs", "ElderBark:2,Iron:15,YmirRemains:2"),
 
@@ -73,7 +74,7 @@ internal static class WarfareItemManagerSyncCompat
         RecipeEntry("Demolisher", "Crafting Station Level", "1"),
         RecipeEntry("Demolisher", "Maximum Crafting Station Level", "4"),
         RecipeEntry("Demolisher", "Require only one resource", "Off"),
-        RecipeEntry("Demolisher", "Quality Multiplier", "1"),
+        RecipeEntry("Demolisher", "Quality Multiplier", "0"),
         RecipeEntry("Demolisher", "Crafting Costs", "YggdrasilWood:10,Iron:20,Eitr:10"),
         RecipeEntry("Demolisher", "Upgrading Costs", "YggdrasilWood:2,Iron:15,Eitr:2")
     };
@@ -93,6 +94,30 @@ internal static class WarfareItemManagerSyncCompat
                    parameters[1].ParameterType == typeof(string) &&
                    parameters[3].ParameterType == typeof(ConfigDescription);
         });
+
+    internal static void TryInstallRecipeUpdateHook(Harmony harmony)
+    {
+        if (!TryGetPlugin(WarfareTweaksCompat.WarfareGuid, out BaseUnityPlugin? plugin) || plugin == null)
+        {
+            return;
+        }
+
+        Type? item = plugin.GetType().Assembly.GetType(ItemManagerTypeName);
+        Type? costs = item?.GetNestedType("SerializedRequirements", BindingFlags.NonPublic);
+        MethodInfo? update = costs == null ? null : AccessTools.DeclaredMethod(item, "UpdateCraftConfig",
+            new[] { typeof(string), costs, costs });
+        if (update == null || update.IsStatic || update.ReturnType != typeof(void) ||
+            AccessTools.DeclaredField(item, "Prefab")?.FieldType != typeof(GameObject))
+        {
+            WarfareTweaksWarningLog.LogOnce("warfare_recipe_update_hook_missing",
+                "Warfare ItemManager recipe update hook unavailable. Throwing axe recipes will refresh on ObjectDB and crafting UI updates.");
+            return;
+        }
+
+        WarfareTweaksCompat.TryPatch(harmony, update, "Warfare recipe cost updates",
+            postfix: new HarmonyMethod(typeof(WarfareThrowableCompat),
+                nameof(WarfareThrowableCompat.RefreshUpgradeRecipesAfterCostChange)));
+    }
 
     internal static void RegisterMissingRecipeConfigs()
     {
@@ -130,7 +155,7 @@ internal static class WarfareItemManagerSyncCompat
             return;
         }
 
-        Dictionary<string, RecipeConfigDefinition> definitions = BuildDefinitions(plugin.Config, craftingTableType, toggleType);
+        Dictionary<string, RecipeConfigDefinition> definitions = BuildDefinitions(plugin.Config, craftingTableType, toggleType, plugin.Info.Metadata.Version);
         if (definitions.Count == 0)
         {
             return;
@@ -176,13 +201,18 @@ internal static class WarfareItemManagerSyncCompat
     private static Dictionary<string, RecipeConfigDefinition> BuildDefinitions(
         ConfigFile configFile,
         Type craftingTableType,
-        Type toggleType)
+        Type toggleType,
+        System.Version warfareVersion)
     {
         Dictionary<string, RecipeConfigDefinition> definitions = new(StringComparer.Ordinal);
 
+        // Warfare 1.9.3 changed these four recipe defaults. Only synthesize a value
+        // for missing keys: saved entries below and existing ConfigFile bindings take precedence.
+        bool legacyQualityDefault = warfareVersion < new System.Version(1, 9, 3);
         foreach (RecipeConfigSeed seed in KnownRecipeEntries)
         {
-            if (TryCreateDefinition(seed.Section, seed.Key, seed.DefaultValue, craftingTableType, toggleType, out RecipeConfigDefinition? definition))
+            string defaultValue = legacyQualityDefault && seed.Key == "Quality Multiplier" ? "1" : seed.DefaultValue;
+            if (TryCreateDefinition(seed.Section, seed.Key, defaultValue, craftingTableType, toggleType, out RecipeConfigDefinition? definition))
             {
                 definitions[ConfigKey(seed.Section, seed.Key)] = definition.GetValueOrDefault();
             }

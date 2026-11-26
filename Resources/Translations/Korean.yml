@@ -1,4 +1,5 @@
 wt_effect_adrenaline: '아드레날린'
+wt_throwable_legacy_stack: '투척 도끼 {0}개가 묶여 있습니다. 강화하거나 소켓을 추가하려면 한 개를 분리하세요.'
 wt_effect_bash: '강타'
 wt_effect_bleeding: '출혈'
 wt_effect_bleeding_secondary: '보조 출혈'
