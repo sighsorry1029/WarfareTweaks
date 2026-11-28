@@ -24,6 +24,7 @@ internal static class WarfareThrowableCompat
     private static readonly HashSet<string> PatchedProjectilePrefabNames = new(StringComparer.OrdinalIgnoreCase);
     private static readonly Dictionary<string, Recipe> RecipesByPrefabOrSharedName = new(StringComparer.OrdinalIgnoreCase);
     private static readonly List<(string PrefabName, Recipe Recipe)> ThrowableUpgradeRecipes = new();
+    internal static IReadOnlyList<(string PrefabName, Recipe Recipe)> RegisteredUpgradeRecipes => ThrowableUpgradeRecipes;
     private static readonly ConditionalWeakTable<Piece.Requirement, object> InheritedForgeCosts = new();
     private static readonly Dictionary<string, GameObject> DropPrefabsBySharedName = new(StringComparer.OrdinalIgnoreCase);
     private static ObjectDB? _cachedRecipeObjectDb;

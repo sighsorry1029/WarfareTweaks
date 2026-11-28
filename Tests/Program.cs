@@ -72,6 +72,7 @@ namespace WarfareTweaks.Tests
                 _runtime = Assembly.LoadFrom(assemblyPath);
                 Console.WriteLine("Runtime methods: " + assemblyPath);
                 RunRuntimeTests();
+                if (args.Length > 1) RunForgeUpgradeContractTest(args[1]);
             }
             catch (Exception exception)
             {

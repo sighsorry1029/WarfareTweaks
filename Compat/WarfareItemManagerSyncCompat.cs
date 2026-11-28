@@ -4,11 +4,13 @@ using System.Collections.Generic;
 using System.Globalization;
 using System.Linq;
 using System.Reflection;
+using System.Reflection.Emit;
 using BepInEx;
 using BepInEx.Bootstrap;
 using BepInEx.Configuration;
 using HarmonyLib;
 using UnityEngine;
+using HiddenRecipeMap = System.Collections.Generic.Dictionary<Recipe, BepInEx.Configuration.ConfigEntryBase?>;
 
 namespace WarfareTweaks;
 
@@ -95,7 +97,7 @@ internal static class WarfareItemManagerSyncCompat
                    parameters[3].ParameterType == typeof(ConfigDescription);
         });
 
-    internal static void TryInstallRecipeUpdateHook(Harmony harmony)
+    internal static void TryInstallRecipeHooks(Harmony harmony)
     {
         if (!TryGetPlugin(WarfareTweaksCompat.WarfareGuid, out BaseUnityPlugin? plugin) || plugin == null)
         {
@@ -111,12 +113,99 @@ internal static class WarfareItemManagerSyncCompat
         {
             WarfareTweaksWarningLog.LogOnce("warfare_recipe_update_hook_missing",
                 "Warfare ItemManager recipe update hook unavailable. Throwing axe recipes will refresh on ObjectDB and crafting UI updates.");
+        }
+        else
+        {
+            WarfareTweaksCompat.TryPatch(harmony, update, "Warfare recipe cost updates",
+                postfix: new HarmonyMethod(typeof(WarfareThrowableCompat),
+                    nameof(WarfareThrowableCompat.RefreshUpgradeRecipesAfterCostChange)));
+        }
+
+        const BindingFlags flags = BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly;
+        Type state = typeof(Dictionary<Assembly, HiddenRecipeMap>);
+        MethodInfo? prefix = item?.GetMethod("Patch_GetAvailableRecipesPrefix", flags, null, new[] { state.MakeByRefType() }, null);
+        MethodInfo? finalizer = item?.GetMethod("Patch_GetAvailableRecipesFinalizer", flags, null, new[] { state }, null);
+        if (prefix?.ReturnType != typeof(void) || finalizer?.ReturnType != typeof(void))
+        {
+            WarfareTweaksWarningLog.LogOnce("warfare_forge_recipe_hook_missing",
+                "Warfare ItemManager upgrade visibility hooks unavailable. Throwing axes may be hidden at the Forge of Potential.");
             return;
         }
 
-        WarfareTweaksCompat.TryPatch(harmony, update, "Warfare recipe cost updates",
-            postfix: new HarmonyMethod(typeof(WarfareThrowableCompat),
-                nameof(WarfareThrowableCompat.RefreshUpgradeRecipesAfterCostChange)));
+        WarfareTweaksCompat.TryPatch(harmony, prefix, "Forge of Potential throwing axe visibility",
+            transpiler: new HarmonyMethod(typeof(WarfareItemManagerSyncCompat), nameof(FilterForgeUpgradeRecipesTranspiler)));
+    }
+
+    private static IEnumerable<CodeInstruction> FilterForgeUpgradeRecipesTranspiler(
+        IEnumerable<CodeInstruction> instructions, MethodBase __originalMethod)
+    {
+        List<CodeInstruction> code = new(instructions);
+        FieldInfo? hidden = __originalMethod.DeclaringType?.GetField("hiddenUpgradeRecipes",
+            BindingFlags.DeclaredOnly | BindingFlags.Static | BindingFlags.NonPublic | BindingFlags.Public);
+        bool LoadsHiddenMap(CodeInstruction ins) => ins.opcode == OpCodes.Ldsfld && Equals(ins.operand, hidden);
+        int load = code.FindIndex(LoadsHiddenMap);
+        MethodInfo keys = typeof(HiddenRecipeMap).GetProperty("Keys")!.GetGetMethod();
+        MethodInfo saveState = typeof(Dictionary<Assembly, HiddenRecipeMap>).GetProperty("Item")!.GetSetMethod();
+        int enumerate = code.FindIndex(ins => ins.Calls(keys));
+        int save = code.FindIndex(ins => ins.Calls(saveState));
+        if (hidden?.FieldType != typeof(HiddenRecipeMap) || load < 0 || code.FindLastIndex(LoadsHiddenMap) != load ||
+            enumerate <= load + 1 || save <= enumerate ||
+            !code[load + 1].IsStloc() || !code[enumerate - 1].IsLdloc() || !code[save - 1].IsLdloc() ||
+            LocalIndex(code[load + 1], OpCodes.Stloc_0) != LocalIndex(code[enumerate - 1], OpCodes.Ldloc_0) ||
+            LocalIndex(code[load + 1], OpCodes.Stloc_0) != LocalIndex(code[save - 1], OpCodes.Ldloc_0))
+        {
+            WarfareTweaksWarningLog.LogOnce("warfare_forge_recipe_shape",
+                "Warfare's upgrade recipe filter was not recognized. Keeping its original Forge of Potential visibility rules.");
+            return code;
+        }
+
+        // ItemManager uses the selected map to disable recipes and passes that same map to its finalizer.
+        code.Insert(load + 1, new CodeInstruction(OpCodes.Call,
+            typeof(WarfareItemManagerSyncCompat).GetMethod(nameof(FilterForgeUpgradeRecipes),
+                BindingFlags.Static | BindingFlags.NonPublic)!));
+        return code;
+
+        static int LocalIndex(CodeInstruction instruction, OpCode firstImplicitLocal) => instruction.operand switch
+        {
+            LocalVariableInfo local => local.LocalIndex,
+            null => instruction.opcode.Value - firstImplicitLocal.Value,
+            _ => Convert.ToInt32(instruction.operand, CultureInfo.InvariantCulture)
+        };
+    }
+
+    private static HiddenRecipeMap FilterForgeUpgradeRecipes(HiddenRecipeMap hidden)
+    {
+        Player? player = Player.m_localPlayer;
+        CraftingStation? station = player != null ? player.GetCurrentCraftingStation() : null;
+        if (station == null || !station.m_upgrader)
+        {
+            return hidden;
+        }
+
+        HiddenRecipeMap? filtered = null;
+        foreach ((string prefab, Recipe recipe) in WarfareThrowableCompat.RegisteredUpgradeRecipes)
+        {
+            if (prefab is not ("ThrowAxeFlint_TW" or "ThrowAxeBronze_TW" or "ThrowAxeIron_TW" or
+                "ThrowAxeSilver_TW" or "ThrowAxeBlackmetal_TW" or "ThrowAxeDvergr_TW") ||
+                recipe == null || !hidden.TryGetValue(recipe, out ConfigEntryBase? toggle) ||
+                recipe.m_item == null || recipe.m_item.m_itemData.m_shared.m_maxQuality <= 1 ||
+                recipe.m_resources == null || !Array.Exists(recipe.m_resources, static row => row?.m_upgraderResource == true &&
+                    row.m_resItem != null && (row.m_amount > 0 || row.m_amountPerLevel > 0)))
+            {
+                continue;
+            }
+
+            // Preserve any explicit ItemManager recipe toggle. The game's own m_enabled check still runs.
+            if (toggle != null && (toggle.BoxedValue is not IConvertible value ||
+                value.GetTypeCode() != TypeCode.Int32 || value.ToInt32(CultureInfo.InvariantCulture) == 0))
+            {
+                continue;
+            }
+
+            filtered ??= new HiddenRecipeMap(hidden, hidden.Comparer);
+            filtered.Remove(recipe);
+        }
+        return filtered ?? hidden;
     }
 
     internal static void RegisterMissingRecipeConfigs()
